@@ -65,7 +65,12 @@ public static class NvDrs {
 '@
 
 $log = Join-Path $PSScriptRoot 'gsync-kick.log'
-function Log($m) { "$(Get-Date -Format s) $m" | Add-Content $log }
+# Guarda solo las ultimas $LogKeep lineas
+$LogKeep = 5
+function Log($m) {
+  $lines = @(Get-Content $log -ErrorAction SilentlyContinue) + "$(Get-Date -Format s) $m"
+  $lines | Select-Object -Last $LogKeep | Set-Content $log
+}
 
 function Find-Target {
   for ($i = 0; $i -lt 10; $i++) {

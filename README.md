@@ -15,7 +15,7 @@ Cambiar la frecuencia de refresco (144 → 120 → 144 Hz) **no** lo arregla: el
 1. Espera a que Windows detecte el monitor (por defecto `AOC2460`, hasta 15 s).
 2. Lee por NVAPI el ajuste global de G-Sync del driver (`VRR_MODE`, `0x1194F158`, en el perfil base de DRS). Es el mismo ajuste que cambia el panel de NVIDIA.
 3. Si G-Sync está habilitado, lo pone en `0` (off), espera 2 s y lo restaura al valor original. Eso fuerza al driver a renegociar G-Sync con el módulo.
-4. Deja una línea en `gsync-kick.log`, junto al script.
+4. Deja una línea en `gsync-kick.log`, junto al script (solo conserva las últimas 5).
 
 Si G-Sync está apagado a propósito en el panel, no toca nada.
 
@@ -43,7 +43,7 @@ powershell -ExecutionPolicy Bypass -File .\gsync-kick.ps1
 
 ## Log
 
-`gsync-kick.log` registra cada ejecución:
+`gsync-kick.log` guarda las últimas 5 ejecuciones (las más viejas se borran solas):
 
 ```
 2026-10-23T22:37:23 \\.\DISPLAY1 (AOC2460): G-Sync 2 -> 0 -> 2 OK
