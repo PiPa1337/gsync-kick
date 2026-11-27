@@ -1,6 +1,11 @@
-# Re-activa G-Sync en el AOC G2460PG al iniciar sesion: apaga y prende el ajuste global de G-Sync
-# del driver (VRR_MODE, el mismo que cambia el panel de NVIDIA) para forzar el handshake del modulo.
-param([string]$MonitorId = 'AOC2460', [int]$OffMs = 2000)
+# Re-activa G-Sync en el AOC G2460PG al iniciar sesion o reanudar desde suspension:
+# apaga y prende las flags globales de G-Sync del driver (VRRFEATUREINDICATOR, VRRREQUESTSTATE y VRR_MODE)
+# para forzar el re-handshake del modulo G-Sync.
+param(
+  [string]$MonitorId = 'AOC2460',
+  [int]$OffMs = 2000,
+  [int]$DelaySec = 0
+)
 
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -45,10 +50,14 @@ public static class NvDrs {
     Chk(D<FH>(0x375DBD6B)(session), "LoadSettings");
     Chk(D<FHP>(0xDA8466A0)(session, out profile), "GetBaseProfile");
   }
-  public static uint Get(uint id) {
+  public static bool TryGet(uint id, out uint val) {
     IntPtr s = NewSetting();
-    try { Chk(D<FGet>(0x73BF8338)(session, profile, id, s), "GetSetting"); return (uint)Marshal.ReadInt32(s, OFF_CUR); }
-    finally { Marshal.FreeHGlobal(s); }
+    try {
+      int r = D<FGet>(0x73BF8338)(session, profile, id, s);
+      if (r != 0) { val = 0; return false; }
+      val = (uint)Marshal.ReadInt32(s, OFF_CUR);
+      return true;
+    } finally { Marshal.FreeHGlobal(s); }
   }
   public static void Set(uint id, uint v) {
     IntPtr s = NewSetting();
@@ -56,11 +65,13 @@ public static class NvDrs {
       Marshal.WriteInt32(s, OFF_ID, (int)id);
       Marshal.WriteInt32(s, OFF_TYPE, 0);  // NVDRS_DWORD_TYPE
       Marshal.WriteInt32(s, OFF_CUR, (int)v);
-      Chk(D<FSet>(0x577DD202)(session, profile, s), "SetSetting");
-      Chk(D<FH>(0xFCBC7E14)(session), "SaveSettings");
+      Chk(D<FSet>(0x577DD202)(session, profile, s), "SetSetting(0x" + id.ToString("X") + ")");
     } finally { Marshal.FreeHGlobal(s); }
   }
-  public static void Close() { if (session != IntPtr.Zero) D<FH>(0xDAD9CFF8)(session); }
+  public static void Save() {
+    Chk(D<FH>(0xFCBC7E14)(session), "SaveSettings");
+  }
+  public static void Close() { if (session != IntPtr.Zero) { D<FH>(0xDAD9CFF8)(session); session = IntPtr.Zero; } }
 }
 '@
 
@@ -81,18 +92,44 @@ function Find-Target {
     if ([Disp]::EnumDisplayDevices($a.DeviceName, 0, [ref]$m, 0) -and $m.DeviceID -match $MonitorId) { return $a.DeviceName }
   }
 }
+
 # Arranca enseguida; si el monitor todavia no aparece, reintenta cada 0,5 s hasta 15 s
 $target = $null
 for ($t = 0; $t -lt 30 -and -not $target; $t++) { $target = Find-Target; if (-not $target) { Start-Sleep -Milliseconds 500 } }
 if (-not $target) { Log "No se encontro el monitor $MonitorId"; exit 1 }
 
-$VRR_MODE = 0x1194F158   # 0 = off, 1 = pantalla completa, 2 = pantalla completa y ventana
+# Espera opcional tras detectar el monitor (util al iniciar sesion / despertar de suspension)
+if ($DelaySec -gt 0) { Start-Sleep -Seconds $DelaySec }
+
+# Flags globales de G-Sync/VRR en el perfil base de NVIDIA DRS
+$settings = @(
+  @{ Name = 'feat'; Id = [uint32]0x1094F157 } # Toggle the VRR global feature (0=off, 1=on)
+  @{ Name = 'req';  Id = [uint32]0x1094F1F7 } # VRR requested state (0=off, 1=FS, 2=FS+windowed)
+  @{ Name = 'mode'; Id = [uint32]0x1194F158 } # Enable G-SYNC globally (0=off, 1=FS, 2=FS+windowed)
+)
+
 try {
   [NvDrs]::Open()
-  $orig = [NvDrs]::Get($VRR_MODE)
-  if ($orig -eq 0) { Log "G-Sync esta desactivado en el panel; no se toca"; exit 0 }
-  [NvDrs]::Set($VRR_MODE, 0); Start-Sleep -Milliseconds $OffMs
-  [NvDrs]::Set($VRR_MODE, $orig)
-  Log "$target ($MonitorId): G-Sync $orig -> 0 -> $orig OK"
+  $active = @()
+  foreach ($s in $settings) {
+    [uint32]$v = 0
+    if ([NvDrs]::TryGet($s.Id, [ref]$v) -and $v -ne 0) {
+      $active += @{ Name = $s.Name; Id = $s.Id; Orig = $v }
+    }
+  }
+  if ($active.Count -eq 0) { Log "G-Sync esta desactivado en el panel; no se toca"; exit 0 }
+
+  # Apaga todas las flags globales juntas y guarda
+  foreach ($s in $active) { [NvDrs]::Set($s.Id, 0) }
+  [NvDrs]::Save()
+
+  Start-Sleep -Milliseconds $OffMs
+
+  # Restaura los valores originales juntos y guarda
+  foreach ($s in $active) { [NvDrs]::Set($s.Id, $s.Orig) }
+  [NvDrs]::Save()
+
+  $summary = ($active | ForEach-Object { "$($_.Name)=$($_.Orig)" }) -join ' '
+  Log "$target ($MonitorId): G-Sync [$summary] -> 0 -> restaurado OK"
 } catch { Log "Error: $_"; exit 1 }
 finally { [NvDrs]::Close() }
