@@ -1,10 +1,11 @@
-# Re-activa G-Sync en el AOC G2460PG al iniciar sesion o reanudar desde suspension:
+# Re-activa G-Sync en el AOC G2460PG al iniciar sesion, despertar de suspension o desbloquear Windows:
 # apaga y prende las flags globales de G-Sync del driver (VRRFEATUREINDICATOR, VRRREQUESTSTATE y VRR_MODE)
 # para forzar el re-handshake del modulo G-Sync.
 param(
   [string]$MonitorId = 'AOC2460',
   [int]$OffMs = 2000,
-  [int]$DelaySec = 0
+  [int]$DelaySec = 0,
+  [switch]$ModeKick
 )
 
 Add-Type @'
@@ -19,7 +20,45 @@ public static class Disp {
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceID;
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string DeviceKey;
   }
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)]
+  public struct DEVMODE {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmDeviceName;
+    public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+    public int dmFields;
+    public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+    public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=32)] public string dmFormName;
+    public short dmLogPixels;
+    public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+    public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+  }
   [DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern bool EnumDisplayDevices(string dev, int i, ref DISPLAY_DEVICE dd, int f);
+  [DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern bool EnumDisplaySettings(string dev, int modeNum, ref DEVMODE dm);
+  [DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern int ChangeDisplaySettingsEx(string dev, ref DEVMODE dm, IntPtr hwnd, uint flags, IntPtr lParam);
+
+  public static string KickMode(string devName, int holdMs) {
+    DEVMODE cur = new DEVMODE(); cur.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+    if (!EnumDisplaySettings(devName, -1, ref cur)) return "no-cur-mode";
+    int origHz = cur.dmDisplayFrequency;
+    int altHz = 0;
+    DEVMODE m = new DEVMODE(); m.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+    for (int i = 0; EnumDisplaySettings(devName, i, ref m); i++) {
+      if (m.dmPelsWidth == cur.dmPelsWidth && m.dmPelsHeight == cur.dmPelsHeight &&
+          m.dmBitsPerPel == cur.dmBitsPerPel && m.dmDisplayFrequency < origHz && m.dmDisplayFrequency > altHz) {
+        altHz = m.dmDisplayFrequency;
+      }
+    }
+    if (altHz == 0) return "no-alt-hz";
+    DEVMODE alt = cur; alt.dmDisplayFrequency = altHz; alt.dmFields = 0x400000; // DM_DISPLAYFREQUENCY
+    int r1 = ChangeDisplaySettingsEx(devName, ref alt, IntPtr.Zero, 0, IntPtr.Zero);
+    if (r1 != 0) return "alt-err=" + r1;
+    try { System.Threading.Thread.Sleep(holdMs); }
+    finally {
+      DEVMODE back = cur; back.dmDisplayFrequency = origHz; back.dmFields = 0x400000;
+      ChangeDisplaySettingsEx(devName, ref back, IntPtr.Zero, 0, IntPtr.Zero);
+    }
+    return origHz + "->" + altHz + "->" + origHz + "Hz";
+  }
 }
 public static class NvDrs {
   [DllImport("nvapi64.dll", EntryPoint="nvapi_QueryInterface")] static extern IntPtr QI(uint id);
@@ -83,53 +122,88 @@ function Log($m) {
   $lines | Select-Object -Last $LogKeep | Set-Content $log
 }
 
-function Find-Target {
-  for ($i = 0; $i -lt 10; $i++) {
-    $a = New-Object Disp+DISPLAY_DEVICE; $a.cb = [Runtime.InteropServices.Marshal]::SizeOf($a)
-    # [NullString]::Value: PowerShell convierte $null en "" al pasarlo como string, y la API necesita NULL
-    if (-not [Disp]::EnumDisplayDevices([NullString]::Value, $i, [ref]$a, 0)) { break }
-    $m = New-Object Disp+DISPLAY_DEVICE; $m.cb = [Runtime.InteropServices.Marshal]::SizeOf($m)
-    if ([Disp]::EnumDisplayDevices($a.DeviceName, 0, [ref]$m, 0) -and $m.DeviceID -match $MonitorId) { return $a.DeviceName }
-  }
-}
-
-# Arranca enseguida; si el monitor todavia no aparece, reintenta cada 0,5 s hasta 15 s
-$target = $null
-for ($t = 0; $t -lt 30 -and -not $target; $t++) { $target = Find-Target; if (-not $target) { Start-Sleep -Milliseconds 500 } }
-if (-not $target) { Log "No se encontro el monitor $MonitorId"; exit 1 }
-
-# Espera opcional tras detectar el monitor (util al iniciar sesion / despertar de suspension)
-if ($DelaySec -gt 0) { Start-Sleep -Seconds $DelaySec }
-
-# Flags globales de G-Sync/VRR en el perfil base de NVIDIA DRS
-$settings = @(
-  @{ Name = 'feat'; Id = [uint32]0x1094F157 } # Toggle the VRR global feature (0=off, 1=on)
-  @{ Name = 'req';  Id = [uint32]0x1094F1F7 } # VRR requested state (0=off, 1=FS, 2=FS+windowed)
-  @{ Name = 'mode'; Id = [uint32]0x1194F158 } # Enable G-SYNC globally (0=off, 1=FS, 2=FS+windowed)
-)
-
+# Mutex para evitar que dos triggers seguidos (ej. suspension + desbloqueo) se pisen
+$mutex = New-Object System.Threading.Mutex($false, 'Local\GSyncKick_Lock')
+$hasLock = $false
 try {
-  [NvDrs]::Open()
-  $active = @()
-  foreach ($s in $settings) {
-    [uint32]$v = 0
-    if ([NvDrs]::TryGet($s.Id, [ref]$v) -and $v -ne 0) {
-      $active += @{ Name = $s.Name; Id = $s.Id; Orig = $v }
+  try { $hasLock = $mutex.WaitOne(0) }
+  catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+  if (-not $hasLock) { Log "Otra instancia ya esta corriendo; se omite"; exit 0 }
+
+  function Find-Target {
+    for ($i = 0; $i -lt 10; $i++) {
+      $a = New-Object Disp+DISPLAY_DEVICE; $a.cb = [Runtime.InteropServices.Marshal]::SizeOf($a)
+      # [NullString]::Value: PowerShell convierte $null en "" al pasarlo como string, y la API necesita NULL
+      if (-not [Disp]::EnumDisplayDevices([NullString]::Value, $i, [ref]$a, 0)) { break }
+      $m = New-Object Disp+DISPLAY_DEVICE; $m.cb = [Runtime.InteropServices.Marshal]::SizeOf($m)
+      if ([Disp]::EnumDisplayDevices($a.DeviceName, 0, [ref]$m, 0) -and $m.DeviceID -match $MonitorId) { return $a.DeviceName }
     }
   }
-  if ($active.Count -eq 0) { Log "G-Sync esta desactivado en el panel; no se toca"; exit 0 }
 
-  # Apaga todas las flags globales juntas y guarda
-  foreach ($s in $active) { [NvDrs]::Set($s.Id, 0) }
-  [NvDrs]::Save()
+  # Arranca enseguida; si el monitor todavia no aparece, reintenta cada 0,5 s hasta 15 s
+  $target = $null
+  for ($t = 0; $t -lt 30 -and -not $target; $t++) { $target = Find-Target; if (-not $target) { Start-Sleep -Milliseconds 500 } }
+  if (-not $target) { Log "No se encontro el monitor $MonitorId"; exit 1 }
 
-  Start-Sleep -Milliseconds $OffMs
+  # Espera opcional tras detectar el monitor (util al iniciar sesion / despertar / desbloquear)
+  if ($DelaySec -gt 0) { Start-Sleep -Seconds $DelaySec }
 
-  # Restaura los valores originales juntos y guarda
-  foreach ($s in $active) { [NvDrs]::Set($s.Id, $s.Orig) }
-  [NvDrs]::Save()
+  # Flags globales de G-Sync/VRR en el perfil base de NVIDIA DRS
+  $settings = @(
+    @{ Name = 'feat'; Id = [uint32]0x1094F157 } # Toggle the VRR global feature (0=off, 1=on)
+    @{ Name = 'req';  Id = [uint32]0x1094F1F7 } # VRR requested state (0=off, 1=FS, 2=FS+windowed)
+    @{ Name = 'mode'; Id = [uint32]0x1194F158 } # Enable G-SYNC globally (0=off, 1=FS, 2=FS+windowed)
+  )
 
-  $summary = ($active | ForEach-Object { "$($_.Name)=$($_.Orig)" }) -join ' '
-  Log "$target ($MonitorId): G-Sync [$summary] -> 0 -> restaurado OK"
-} catch { Log "Error: $_"; exit 1 }
-finally { [NvDrs]::Close() }
+  $active = @()
+  $toggledOff = $false
+  $restored = $false
+  try {
+    [NvDrs]::Open()
+    foreach ($s in $settings) {
+      [uint32]$v = 0
+      if ([NvDrs]::TryGet($s.Id, [ref]$v) -and $v -ne 0) {
+        $active += @{ Name = $s.Name; Id = $s.Id; Orig = $v }
+      }
+    }
+    if ($active.Count -eq 0) { Log "G-Sync esta desactivado en el panel; no se toca"; exit 0 }
+
+    # Apaga todas las flags globales juntas y guarda
+    foreach ($s in $active) { [NvDrs]::Set($s.Id, 0) }
+    [NvDrs]::Save()
+    $toggledOff = $true
+
+    Start-Sleep -Milliseconds $OffMs
+
+    # Restaura los valores originales juntos y guarda
+    foreach ($s in $active) { [NvDrs]::Set($s.Id, $s.Orig) }
+    [NvDrs]::Save()
+    $restored = $true
+
+    $extra = ''
+    if ($ModeKick) {
+      Start-Sleep -Milliseconds 500
+      $mk = [Disp]::KickMode($target, 500)
+      $extra = " | modekick=$mk"
+    }
+
+    $summary = ($active | ForEach-Object { "$($_.Name)=$($_.Orig)" }) -join ' '
+    Log "$target ($MonitorId): G-Sync [$summary] -> 0 -> restaurado$extra OK"
+  } catch {
+    Log "Error: $_"
+    exit 1
+  } finally {
+    # Rollback seguro: si se apago G-Sync y algo fallo antes de restaurar, intenta dejarlo como estaba
+    if ($toggledOff -and -not $restored) {
+      try {
+        foreach ($s in $active) { [NvDrs]::Set($s.Id, $s.Orig) }
+        [NvDrs]::Save()
+        Log "Rollback: G-Sync restaurado tras interrupcion"
+      } catch {}
+    }
+    [NvDrs]::Close()
+  }
+} finally {
+  if ($hasLock) { $mutex.ReleaseMutex() }
+  $mutex.Dispose()
+}

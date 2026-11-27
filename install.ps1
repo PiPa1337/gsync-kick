@@ -1,28 +1,58 @@
 # Registra (o quita con -Uninstall) la tarea programada que corre gsync-kick.ps1
-# al iniciar sesion y al reanudar desde suspension.
+# al iniciar sesion, al reanudar desde suspension y al desbloquear Windows,
+# y crea un acceso directo en el Menu Inicio con atajo Ctrl+Alt+G.
 param(
   [switch]$Uninstall,
-  [int]$DelaySec = 5
+  [int]$DelaySec = 5,
+  [switch]$ModeKick,
+  [switch]$NoShortcut
 )
 
 $name = 'GSync Kick (AOC)'
+$shortcutPath = Join-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" 'GSync Kick.lnk'
+
 if ($Uninstall) {
-  Unregister-ScheduledTask -TaskName $name -Confirm:$false
-  "Tarea '$name' eliminada."
+  Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+  if (Test-Path $shortcutPath) { Remove-Item $shortcutPath -Force }
+  "Tarea '$name' y acceso directo eliminados."
   return
 }
 
 $script = Join-Path $PSScriptRoot 'gsync-kick.ps1'
-$act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -DelaySec $DelaySec"
+$mkArg = if ($ModeKick) { ' -ModeKick' } else { '' }
+$userId = "$env:USERDOMAIN\$env:USERNAME"
 
-$logonTrg = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -DelaySec $DelaySec$mkArg"
 
-# Trigger adicional: al reanudar Windows desde suspension (Power-Troubleshooter Event ID 1)
+# 1. Al iniciar sesion
+$logonTrg = New-ScheduledTaskTrigger -AtLogOn -User $userId
+
+# 2. Al reanudar desde suspension (Power-Troubleshooter Event ID 1)
 $eventClass = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
 $wakeTrg = New-CimInstance -CimClass $eventClass -ClientOnly
 $wakeTrg.Subscription = "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select></Query></QueryList>"
 $wakeTrg.Enabled = $true
 
+# 3. Al desbloquear la sesion (StateChange = 8 -> TASK_SESSION_UNLOCK)
+$stateClass = Get-CimClass -ClassName MSFT_TaskSessionStateChangeTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
+$unlockTrg = New-CimInstance -CimClass $stateClass -ClientOnly
+$unlockTrg.StateChange = 8
+$unlockTrg.UserId = $userId
+$unlockTrg.Enabled = $true
+
 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName $name -Action $act -Trigger @($logonTrg, $wakeTrg) -Settings $set -Description 'Re-negocia G-Sync en el monitor con modulo G-Sync al iniciar sesion y al despertar de suspension' -Force | Out-Null
-"Tarea '$name' registrada: corre $script (-DelaySec $DelaySec) al iniciar sesion y al despertar de suspension."
+Register-ScheduledTask -TaskName $name -Action $act -Trigger @($logonTrg, $wakeTrg, $unlockTrg) -Settings $set -Description 'Re-negocia G-Sync en el monitor con modulo G-Sync al iniciar sesion, despertar de suspension o desbloquear Windows' -Force | Out-Null
+
+if (-not $NoShortcut) {
+  $wsh = New-Object -ComObject WScript.Shell
+  $lnk = $wsh.CreateShortcut($shortcutPath)
+  $lnk.TargetPath = 'powershell.exe'
+  $lnk.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`"$mkArg"
+  $lnk.WorkingDirectory = $PSScriptRoot
+  $lnk.WindowStyle = 7
+  $lnk.Hotkey = 'CTRL+ALT+G'
+  $lnk.Description = 'Re-negocia G-Sync manualmente (GSync Kick)'
+  $lnk.Save()
+}
+
+"Tarea '$name' registrada (Logon + Wake + Unlock, -DelaySec $DelaySec$mkArg)" + $(if (-not $NoShortcut) { " y acceso directo creado en Menu Inicio (Ctrl+Alt+G)." } else { '.' })

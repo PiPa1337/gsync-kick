@@ -1,6 +1,6 @@
 # GSync Kick
 
-Script de PowerShell que arregla un bug de los monitores con **módulo G-Sync original** (G-Sync "Ultimate"/hardware, pre-2019) en Windows: después de reiniciar o volver de suspensión, el panel de control de NVIDIA dice que G-Sync está activado, pero el monitor no lo está usando. La única solución manual es apagar y prender G-Sync en el panel. Este script lo hace solo al iniciar sesión y al despertar de suspensión.
+Script de PowerShell que arregla un bug de los monitores con **módulo G-Sync original** (G-Sync "Ultimate"/hardware, pre-2019) en Windows: después de reiniciar, volver de suspensión o desbloquear la sesión tras standby de pantalla, el panel de control de NVIDIA dice que G-Sync está activado, pero el monitor no lo está usando. La única solución manual es apagar y prender G-Sync en el panel. Este script lo hace solo.
 
 Probado con un **AOC G2460PG** (módulo G-Sync) + un **HP OMEN 24** (G-Sync Compatible), ambos por DisplayPort, en una RTX 3070 con Windows 10.
 
@@ -8,17 +8,19 @@ Probado con un **AOC G2460PG** (módulo G-Sync) + un **HP OMEN 24** (G-Sync Comp
 
 El módulo G-Sync negocia el modo VRR con la GPU cuando se entrena el enlace DisplayPort. Si el monitor termina de despertar después de que el driver lo enumeró, el driver queda creyendo que G-Sync está activo pero el módulo nunca entró en ese modo. Es más común cuando se mezclan un monitor con módulo y uno G-Sync Compatible.
 
-Cambiar la frecuencia de refresco (144 → 120 → 144 Hz) **no** lo arregla: el driver hace el cambio de modo, pero no renegocia G-Sync porque cree que ya está activo.
+Cambiar solo la frecuencia de refresco (144 → 120 → 144 Hz) **no** lo arregla: el driver hace el cambio de modo, pero no renegocia G-Sync porque cree que ya está activo.
 
 ## Qué hace
 
-1. Espera a que Windows detecte el monitor (por defecto `AOC2460`, hasta 15 s) y aplica una espera opcional (`-DelaySec`, por defecto `5` s en la tarea programada) para que se estabilice el enlace DisplayPort.
-2. Lee por NVAPI las tres flags globales de G-Sync del perfil base de DRS:
+1. Toma un **Mutex** (`Local\GSyncKick_Lock`) para evitar que dos triggers seguidos (por ejemplo, despertar + desbloquear sesión) se pisen.
+2. Espera a que Windows detecte el monitor (por defecto `AOC2460`, hasta 15 s) y aplica una espera opcional (`-DelaySec`, por defecto `5` s en la tarea programada) para que se estabilice el enlace DisplayPort.
+3. Lee por NVAPI las tres flags globales de G-Sync del perfil base de DRS:
    - `0x1094F157` (*Toggle the VRR global feature*)
    - `0x1094F1F7` (*VRR requested state*)
    - `0x1194F158` (*Enable G-SYNC globally*)
-3. Si G-Sync está habilitado, apaga todas las flags juntas (`0`), guarda, espera `2 s` y las restaura a sus valores originales en un solo guardado. Eso replica el destildar/tildar "Activar G-SYNC" del panel de NVIDIA y fuerza al driver a renegociar G-Sync con el módulo.
-4. Deja una línea en `gsync-kick.log`, junto al script (solo conserva las últimas 5).
+4. Si G-Sync está habilitado, apaga todas las flags juntas (`0`), guarda, espera `2 s` y las restaura a sus valores originales en un solo guardado (con **rollback seguro** en `finally` para nunca dejar G-Sync apagado si se interrumpe).
+5. Opcionalmente, con `-ModeKick`, hace además un cambio breve de frecuencia (ej. `144 → 120 → 144 Hz`) después de reactivar las flags para forzar el re-entrenamiento del modo si hiciera falta.
+6. Deja una línea en `gsync-kick.log`, junto al script (solo conserva las últimas 5).
 
 Si G-Sync está apagado a propósito en el panel, no toca nada.
 
@@ -26,22 +28,24 @@ Si G-Sync está apagado a propósito en el panel, no toca nada.
 
 1. Cloná o descargá este repo en una carpeta fija (no en `AppData`).
 2. Si tu monitor no es el AOC G2460PG, cambiá `$MonitorId` en `gsync-kick.ps1` por el código de tu monitor (por ejemplo, con `Get-CimInstance -Namespace root\wmi WmiMonitorID`).
-3. Registrá la tarea programada (se dispara al iniciar sesión y al reanudar desde suspensión):
+3. Registrá la tarea programada (se dispara al **iniciar sesión**, al **despertar de suspensión** y al **desbloquear Windows**) y crea un acceso directo en el Menú Inicio con el atajo **`Ctrl+Alt+G`**:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Para quitarla:
+Opciones de `install.ps1`:
+- `-DelaySec 10`: cambia la espera inicial tras detectar el monitor (default `5`).
+- `-ModeKick`: activa también el cambio rápido de frecuencia tras reactivar G-Sync.
+- `-NoShortcut`: omite el acceso directo del Menú Inicio.
+- `-Uninstall`: elimina la tarea programada y el acceso directo.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
-```
-
-Para probarlo a mano mientras el bug está activo (sin espera inicial):
+Para probarlo a mano (sin espera inicial):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\gsync-kick.ps1
+# o con cambio de frecuencia incluido:
+powershell -ExecutionPolicy Bypass -File .\gsync-kick.ps1 -ModeKick
 ```
 
 ## Log
@@ -49,10 +53,8 @@ powershell -ExecutionPolicy Bypass -File .\gsync-kick.ps1
 `gsync-kick.log` guarda las últimas 5 ejecuciones (las más viejas se borran solas):
 
 ```
-2026-11-27T19:38:00 \\.\DISPLAY1 (AOC2460): G-Sync [feat=1 req=2 mode=2] -> 0 -> restaurado OK
+2026-11-27T20:10:00 \\.\DISPLAY1 (AOC2460): G-Sync [feat=1 req=2 mode=2] -> 0 -> restaurado OK
 ```
-
-Si después de un reinicio G-Sync sigue sin activarse y el log dice `OK`, probá subir `-DelaySec` al registrar la tarea (por ejemplo `.\install.ps1 -DelaySec 10`).
 
 ## Parpadeo en juegos
 
