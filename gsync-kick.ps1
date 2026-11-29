@@ -6,7 +6,8 @@ param(
   [int]$OffMs = 2000,
   [int]$DelaySec = 0,
   [switch]$NoModeKick,
-  [switch]$ModeKick  # obsoleto: el cambio de frecuencia ahora es el default (usar -NoModeKick para omitirlo)
+  [switch]$ModeKick,  # obsoleto: el cambio de frecuencia ahora es el default (usar -NoModeKick para omitirlo)
+  [string]$Source = 'manual'
 )
 
 Add-Type @'
@@ -117,9 +118,9 @@ public static class NvDrs {
 
 $log = Join-Path $PSScriptRoot 'gsync-kick.log'
 # Guarda solo las ultimas $LogKeep lineas
-$LogKeep = 5
+$LogKeep = 20
 function Log($m) {
-  $lines = @(Get-Content $log -ErrorAction SilentlyContinue) + "$(Get-Date -Format s) $m"
+  $lines = @(Get-Content $log -ErrorAction SilentlyContinue) + "$(Get-Date -Format s) [$Source] $m"
   $lines | Select-Object -Last $LogKeep | Set-Content $log
 }
 
