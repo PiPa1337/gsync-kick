@@ -5,7 +5,8 @@ param(
   [string]$MonitorId = 'AOC2460',
   [int]$OffMs = 2000,
   [int]$DelaySec = 0,
-  [switch]$ModeKick
+  [switch]$NoModeKick,
+  [switch]$ModeKick  # obsoleto: el cambio de frecuencia ahora es el default (usar -NoModeKick para omitirlo)
 )
 
 Add-Type @'
@@ -168,24 +169,26 @@ try {
     }
     if ($active.Count -eq 0) { Log "G-Sync esta desactivado en el panel; no se toca"; exit 0 }
 
-    # Apaga todas las flags globales juntas y guarda
+    # Guardar en DRS solo cambia el perfil: el driver no re-negocia G-Sync con el monitor
+    # hasta que hay un cambio de modo (lo que hace el panel de NVIDIA al dar "Aplicar").
+    # Por eso, despues de cada guardado se fuerza un cambio de modo (salto de frecuencia).
+    $mk1 = 'skip'; $mk2 = 'skip'
+
+    # 1. Apaga todas las flags globales juntas, guarda y fuerza un modeset con VRR apagado
     foreach ($s in $active) { [NvDrs]::Set($s.Id, 0) }
     [NvDrs]::Save()
     $toggledOff = $true
+    if (-not $NoModeKick) { Start-Sleep -Milliseconds 500; $mk1 = [Disp]::KickMode($target, 500) }
 
     Start-Sleep -Milliseconds $OffMs
 
-    # Restaura los valores originales juntos y guarda
+    # 2. Restaura los valores originales, guarda y fuerza otro modeset: aca el modulo hace el handshake
     foreach ($s in $active) { [NvDrs]::Set($s.Id, $s.Orig) }
     [NvDrs]::Save()
     $restored = $true
+    if (-not $NoModeKick) { Start-Sleep -Milliseconds 500; $mk2 = [Disp]::KickMode($target, 500) }
 
-    $extra = ''
-    if ($ModeKick) {
-      Start-Sleep -Milliseconds 500
-      $mk = [Disp]::KickMode($target, 500)
-      $extra = " | modekick=$mk"
-    }
+    $extra = " | modeset off=$mk1 on=$mk2"
 
     $summary = ($active | ForEach-Object { "$($_.Name)=$($_.Orig)" }) -join ' '
     Log "$target ($MonitorId): G-Sync [$summary] -> 0 -> restaurado$extra OK"
@@ -198,6 +201,7 @@ try {
       try {
         foreach ($s in $active) { [NvDrs]::Set($s.Id, $s.Orig) }
         [NvDrs]::Save()
+        if (-not $NoModeKick) { [void][Disp]::KickMode($target, 500) }
         Log "Rollback: G-Sync restaurado tras interrupcion"
       } catch {}
     }

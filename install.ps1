@@ -4,7 +4,7 @@
 param(
   [switch]$Uninstall,
   [int]$DelaySec = 5,
-  [switch]$ModeKick,
+  [switch]$NoModeKick,
   [switch]$NoShortcut
 )
 
@@ -19,7 +19,7 @@ if ($Uninstall) {
 }
 
 $script = Join-Path $PSScriptRoot 'gsync-kick.ps1'
-$mkArg = if ($ModeKick) { ' -ModeKick' } else { '' }
+$mkArg = if ($NoModeKick) { ' -NoModeKick' } else { '' }
 $userId = "$env:USERDOMAIN\$env:USERNAME"
 
 $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -DelaySec $DelaySec$mkArg"

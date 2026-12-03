@@ -19,7 +19,7 @@ Cambiar solo la frecuencia de refresco (144 → 120 → 144 Hz) **no** lo arregl
    - `0x1094F1F7` (*VRR requested state*)
    - `0x1194F158` (*Enable G-SYNC globally*)
 4. Si G-Sync está habilitado, apaga todas las flags juntas (`0`), guarda, espera `2 s` y las restaura a sus valores originales en un solo guardado (con **rollback seguro** en `finally` para nunca dejar G-Sync apagado si se interrumpe).
-5. Opcionalmente, con `-ModeKick`, hace además un cambio breve de frecuencia (ej. `144 → 120 → 144 Hz`) después de reactivar las flags para forzar el re-entrenamiento del modo si hiciera falta.
+5. Después de **cada** guardado (apagar y reactivar) hace un cambio breve de frecuencia (ej. `144 → 120 → 144 Hz`). Guardar las flags solo cambia el perfil; el driver no re-negocia G-Sync con el monitor hasta que hay un cambio de modo, que es lo que hace el panel de NVIDIA al dar "Aplicar". Se puede omitir con `-NoModeKick`.
 6. Deja una línea en `gsync-kick.log`, junto al script (solo conserva las últimas 5).
 
 Si G-Sync está apagado a propósito en el panel, no toca nada.
@@ -36,7 +36,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 Opciones de `install.ps1`:
 - `-DelaySec 10`: cambia la espera inicial tras detectar el monitor (default `5`).
-- `-ModeKick`: activa también el cambio rápido de frecuencia tras reactivar G-Sync.
+- `-NoModeKick`: omite los cambios de frecuencia (solo cambia las flags; en general no alcanza).
 - `-NoShortcut`: omite el acceso directo del Menú Inicio.
 - `-Uninstall`: elimina la tarea programada y el acceso directo.
 
@@ -44,8 +44,8 @@ Para probarlo a mano (sin espera inicial):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\gsync-kick.ps1
-# o con cambio de frecuencia incluido:
-powershell -ExecutionPolicy Bypass -File .\gsync-kick.ps1 -ModeKick
+# o sin los cambios de frecuencia:
+powershell -ExecutionPolicy Bypass -File .\gsync-kick.ps1 -NoModeKick
 ```
 
 ## Log
@@ -53,7 +53,7 @@ powershell -ExecutionPolicy Bypass -File .\gsync-kick.ps1 -ModeKick
 `gsync-kick.log` guarda las últimas 5 ejecuciones (las más viejas se borran solas):
 
 ```
-2026-11-27T20:10:00 \\.\DISPLAY1 (AOC2460): G-Sync [feat=1 req=2 mode=2] -> 0 -> restaurado OK
+2026-11-27T20:10:00 \\.\DISPLAY1 (AOC2460): G-Sync [feat=1 req=2 mode=2] -> 0 -> restaurado | modeset off=144->120->144Hz on=144->120->144Hz OK
 ```
 
 ## Parpadeo en juegos
