@@ -55,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File .\gsync-kick.ps1 -NoModeKick
 `gsync-kick.log` guarda las últimas 20 ejecuciones (las más viejas se borran solas):
 
 ```
-2026-12-02T17:00:00 [manual] \.\DISPLAY1 (AOC2460): G-Sync [feat=1 req=2 mode=2] -> 0 -> restaurado | modeset off=144->120->144Hz on=144->120->144Hz OK
+2026-12-02T17:00:00 [manual] \\.\DISPLAY1 (AOC2460): G-Sync [feat=1 req=2 mode=2] -> 0 -> restaurado | modeset off=144->120->144Hz on=144->120->144Hz OK
 ```
 
 ## Parpadeo en juegos
